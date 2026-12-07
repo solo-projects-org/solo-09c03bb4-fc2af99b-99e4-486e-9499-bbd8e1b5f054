@@ -1,0 +1,67 @@
+### 货运站码互换 API 演示请求（IntelliJ HTTP Client / 可对照 curl 使用）
+### 基础地址
+@host = http://127.0.0.1:8000
+
+### 0. 健康检查
+GET {{host}}/health
+
+### 1. 查看旧库初始状态（空闲码 F000；A=3 单 B=4 单 C=2 单 D=1 单）
+GET {{host}}/api/legacy
+
+### 2. 正常换码：A001 <-> B002，额度 50（实际只需 10 笔：小站 A 改两次 3*2+4）
+POST {{host}}/api/swap-orders
+Content-Type: application/json
+
+{
+  "order_no": "SO-DEMO-01",
+  "target_codes": {"A001": "B002", "B002": "A001"},
+  "rewrite_cap": 50
+}
+
+### 3. 查单
+GET {{host}}/api/swap-orders/SO-DEMO-01
+
+### 4. 查看换码后的旧库（运单 station_id 归属不变，station_code 跟随本站；空闲码已归还）
+GET {{host}}/api/legacy
+
+### 5. 重置演示数据
+POST {{host}}/api/admin/reseed
+
+### 6. 超额度退回：同样的互换需要 10 笔，只给 9 笔 -> REJECTED，旧库原样
+POST {{host}}/api/swap-orders
+Content-Type: application/json
+
+{
+  "order_no": "SO-DEMO-CAP",
+  "target_codes": {"A001": "B002", "B002": "A001"},
+  "rewrite_cap": 9
+}
+
+### 7. 中断续做：在第 1 步旧库提交后、进度落账前模拟崩溃（需开启故障注入）
+POST {{host}}/api/swap-orders
+Content-Type: application/json
+
+{
+  "order_no": "SO-DEMO-CRASH",
+  "target_codes": {"A001": "B002", "B002": "A001"},
+  "rewrite_cap": 50,
+  "crash_after_step": 1
+}
+
+### 8. 此时查单：RUNNING、steps_applied=0，但旧库里 A 站已挂空闲码 F000
+GET {{host}}/api/swap-orders/SO-DEMO-CRASH
+###
+GET {{host}}/api/legacy
+
+### 9. “重启”后续做：服务对账旧库认出第 1 步已生效，从第 2 步接着做
+POST {{host}}/api/swap-orders/SO-DEMO-CRASH/resume
+
+### 10. 三站循环：A->B->C->A，最小站 C(2 单) 改两次，共 11 笔、4 步
+POST {{host}}/api/swap-orders
+Content-Type: application/json
+
+{
+  "order_no": "SO-DEMO-3",
+  "target_codes": {"A001": "B002", "B002": "C003", "C003": "A001"},
+  "rewrite_cap": 50
+}

@@ -1,0 +1,23 @@
+services:
+  swap-api:
+    build: .
+    image: freight-station-swap:1.0.0
+    container_name: freight-station-swap
+    ports:
+      - "8000:8000"
+    environment:
+      # 数据文件落在挂载卷，容器重启后进度与旧库都在，可按单号续做
+      SWAP_DATA_DIR: /data
+      # 演示故障注入：允许请求携带 crash_after_step 模拟中断
+      SWAP_ENABLE_FAULT_INJECTION: "true"
+    volumes:
+      - swap-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  swap-data:
