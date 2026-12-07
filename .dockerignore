@@ -1,0 +1,13 @@
+# 本地虚拟环境与运行期数据（容器内使用 /data 卷）
+.venv/
+venv/
+data/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.git/
+.gitignore
+# 演示/临时产物
+/tmp/
+*.log

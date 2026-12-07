@@ -7,7 +7,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 
-from . import planner
+from . import planner, quota
 from .config import settings
 from .database import app_conn, legacy_conn
 
@@ -25,6 +25,13 @@ class ActiveOrderConflict(Exception):
 
 class LegacyDiverged(Exception):
     """旧库实际状态与方案的任何前缀都对不上，无法安全续做。"""
+
+
+class LegacyBusyRetry(Exception):
+    """接单检查期间旧库被外部持续提交，重判多轮仍有竞争；请客户端重试。
+
+    抛出时本服务尚未向进度库登记任何单据，因此不会留下执行中的单。
+    """
 
 
 class SimulatedCrash(RuntimeError):
@@ -274,6 +281,61 @@ def _run_remaining(order: OrderRecord) -> dict:
 # ---------------------------------------------------------------------------
 # 对外用例
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 接单登记
+# ---------------------------------------------------------------------------
+def _insert_rejected_record(
+    ap: sqlite3.Connection,
+    order_no: str,
+    target_codes: dict[str, str],
+    rewrite_cap: int,
+    free_code: str | None,
+    reason: str,
+) -> None:
+    """把整单退回结果落进度库（REJECTED 不参与“同一时间一张 RUNNING”约束）。"""
+    ap.execute(
+        """
+        INSERT INTO swap_orders(order_no, status, target_mapping,
+            rewrite_cap, planned_total, plan, free_code, reject_reason)
+        VALUES (?, 'REJECTED', ?, ?, 0, '[]', ?, ?)
+        """,
+        (order_no, json.dumps(target_codes), rewrite_cap, free_code, reason),
+    )
+    ap.execute(
+        "INSERT OR IGNORE INTO swap_progress(order_no) VALUES (?)",
+        (order_no,),
+    )
+
+
+def _insert_running_order(
+    ap: sqlite3.Connection,
+    order_no: str,
+    target_codes: dict[str, str],
+    rewrite_cap: int,
+    crash_after_step: int | None,
+    evaluation: quota.Evaluation,
+) -> OrderRecord:
+    """额度与快照复核通过后，登记 RUNNING 单与空进度，并载回记录。"""
+    ap.execute(
+        """
+        INSERT INTO swap_orders(order_no, status, target_mapping, rewrite_cap,
+            planned_total, plan, free_code, crash_after_step)
+        VALUES (?, 'RUNNING', ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            order_no,
+            json.dumps(target_codes),
+            rewrite_cap,
+            evaluation.total,
+            json.dumps([s.to_dict() for s in evaluation.steps]),
+            evaluation.free_code,
+            json.dumps(crash_after_step),
+        ),
+    )
+    ap.execute("INSERT INTO swap_progress(order_no) VALUES (?)", (order_no,))
+    return _load_order(ap, order_no)
+
+
 def create_order(
     order_no: str,
     target_codes: dict[str, str],
@@ -285,79 +347,92 @@ def create_order(
             "故障注入未开启（需设置 SWAP_ENABLE_FAULT_INJECTION=true）"
         )
 
-    with _order_lock, app_conn() as ap, legacy_conn() as lg:
-        existing = ap.execute(
-            "SELECT order_no, status FROM swap_orders WHERE order_no = ?",
-            (order_no,),
-        ).fetchone()
-        if existing is not None:
-            raise ActiveOrderConflict(f"单号 {order_no} 已存在")
-        active = _active_order_exists(ap)
-        if active is not None:
-            raise ActiveOrderConflict(
-                f"已有换码单 {active} 正在执行，同一时间只允许一张换码单"
-            )
+    order: OrderRecord | None = None
+    rejected_view: dict | None = None
 
-        stations = [
-            dict(row)
-            for row in lg.execute(
-                "SELECT station_id, station_code, station_name FROM stations"
-            )
-        ]
-        counts = {
-            row["station_id"]: row["n"]
-            for row in lg.execute(
-                "SELECT station_id, COUNT(*) AS n FROM waybills GROUP BY station_id"
-            )
-        }
-        counts = {sid: counts.get(sid, 0) for sid in (s["station_id"] for s in stations)}
-        free = lg.execute(
-            "SELECT free_code FROM free_code_state WHERE id = 1"
-        ).fetchone()[0]
-
-        try:
-            steps = planner.build_plan(target_codes, stations, counts, free)
-            if not steps:
-                raise planner.PlanError("提交的站码均无变化，没有需要互换的站")
-            total = planner.planned_total(steps)
-            if total > rewrite_cap:
-                raise planner.PlanError(
-                    f"完整方案需改写 {total} 笔，超过本单上限 {rewrite_cap}，整单退回"
-                )
-        except planner.PlanError as exc:
-            ap.execute(
-                """
-                INSERT INTO swap_orders(order_no, status, target_mapping,
-                    rewrite_cap, planned_total, plan, free_code, reject_reason)
-                VALUES (?, 'REJECTED', ?, ?, 0, '[]', ?, ?)
-                """,
-                (order_no, json.dumps(target_codes), rewrite_cap, free, str(exc)),
-            )
-            ap.execute(
-                "INSERT OR IGNORE INTO swap_progress(order_no) VALUES (?)",
+    # 注意：_order_lock 只覆盖“守卫 + 快照检查 + 登记”，执行期在锁外进行
+    # （与旧版一致）；RUNNING 状态 + 活跃单查询负责阻止新单接入，
+    # 这样并发提交测试中落败的请求能在赢家执行期间立即收到 409。
+    with _order_lock:
+        # 进度库侧守卫：重号 / 已有 RUNNING 单
+        with app_conn() as ap:
+            existing = ap.execute(
+                "SELECT order_no, status FROM swap_orders WHERE order_no = ?",
                 (order_no,),
+            ).fetchone()
+            if existing is not None:
+                raise ActiveOrderConflict(f"单号 {order_no} 已存在")
+            active = _active_order_exists(ap)
+            if active is not None:
+                raise ActiveOrderConflict(
+                    f"已有换码单 {active} 正在执行，同一时间只允许一张换码单"
+                )
+
+        # 快照额度检查：计数与排单共用同一份旧库快照；
+        # 纯两站对调走只数参与站的快路径，超额可早退并给出已证实下界。
+        # 登记前在旧库上取 BEGIN IMMEDIATE 写锁重算指纹：
+        #   * 指纹一致 -> 快照之后旧库没有影响本单决策的提交，当场登记；
+        #   * 指纹不一致 -> 期间旧库被直接补录/改写，释放锁后用新快照重判；
+        #   * 连续多轮仍竞争 -> 抛 LegacyBusyRetry（409 提示重试），
+        #     此时尚未写任何单据，不会留下执行中的单。
+        for _round in range(quota.MAX_REJUDGE_ROUNDS):
+            evaluation = quota.evaluate(target_codes, rewrite_cap)
+            registered = False
+
+            with legacy_conn() as guard:
+                guard.execute("BEGIN IMMEDIATE")
+                try:
+                    current_fp = quota.legacy_state_fingerprint(guard)
+                    if current_fp != evaluation.fingerprint:
+                        # 快照之后旧库又有提交：本轮判定作废，下一轮按新数据重判
+                        guard.execute("COMMIT")
+                        continue
+
+                    with app_conn() as ap:
+                        if not evaluation.ok:
+                            reason = (
+                                evaluation.reject_reason
+                                or "额度检查未通过，整单退回"
+                            )
+                            _insert_rejected_record(
+                                ap,
+                                order_no,
+                                target_codes,
+                                rewrite_cap,
+                                evaluation.free_code,
+                                reason,
+                            )
+                            rejected_view = _rejected_view(
+                                order_no, reason, target_codes, rewrite_cap
+                            )
+                        else:
+                            order = _insert_running_order(
+                                ap,
+                                order_no,
+                                target_codes,
+                                rewrite_cap,
+                                crash_after_step,
+                                evaluation,
+                            )
+                    # 登记完成才释放旧库写锁；执行期每步仍有自己的事务与前置校验
+                    guard.execute("COMMIT")
+                    registered = True
+                except Exception:
+                    guard.execute("ROLLBACK")
+                    raise
+
+            if registered:
+                break
+        else:
+            raise LegacyBusyRetry(
+                f"接单检查期间旧库在连续 {quota.MAX_REJUDGE_ROUNDS} 轮快照"
+                "复核中都有新提交，本次未登记任何换码单、不会留下执行中的单，"
+                "请稍后重试"
             )
-            return _rejected_view(order_no, str(exc), target_codes, rewrite_cap)
 
-        ap.execute(
-            """
-            INSERT INTO swap_orders(order_no, status, target_mapping, rewrite_cap,
-                planned_total, plan, free_code, crash_after_step)
-            VALUES (?, 'RUNNING', ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                order_no,
-                json.dumps(target_codes),
-                rewrite_cap,
-                total,
-                json.dumps([s.to_dict() for s in steps]),
-                free,
-                json.dumps(crash_after_step),
-            ),
-        )
-        ap.execute("INSERT INTO swap_progress(order_no) VALUES (?)", (order_no,))
-        order = _load_order(ap, order_no)
-
+    if rejected_view is not None:
+        return rejected_view
+    assert order is not None
     result = _run_remaining(order)
     return _order_view(order_no, result=result)
 

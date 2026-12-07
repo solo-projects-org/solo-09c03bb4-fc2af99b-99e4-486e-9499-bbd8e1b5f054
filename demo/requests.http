@@ -65,3 +65,75 @@ Content-Type: application/json
   "target_codes": {"A001": "B002", "B002": "C003", "C003": "A001"},
   "rewrite_cap": 50
 }
+
+### 11. 【快速额度·超额早退】先直接给旧库 A001 站补 2000 张运单（绕过本服务）：
+###   本地 venv 运行时（库在 data/demo-run/legacy.db，路径按实际 SWAP_DATA_DIR）：
+###   .venv/bin/python - <<'PY'
+###   import sqlite3
+###   db = "data/fast-demo/legacy.db"   # 或当前服务使用的 SWAP_LEGACY_DB
+###   with sqlite3.connect(db) as c:
+###       c.executemany("INSERT OR IGNORE INTO waybills(waybill_no,station_id,station_code) VALUES(?,?,?)",
+###                     [(f"WB-FAST-BIG-A-{i:06d}",1,"A001") for i in range(2000)])
+###       c.commit()
+###   PY
+###   Docker Compose 运行时（沿用 swap-data 卷，库在容器 /data/legacy_warehouse.db）：
+###   docker compose exec -T swap-api python - <<'PY'
+###   import sqlite3
+###   with sqlite3.connect("/data/legacy_warehouse.db") as c:
+###       c.executemany("INSERT OR IGNORE INTO waybills(waybill_no,station_id,station_code) VALUES(?,?,?)",
+###                     [(f"WB-FAST-BIG-A-{i:06d}",1,"A001") for i in range(2000)])
+###       c.commit()
+###   PY
+### 然后提交：cap=50 < 已证实下界 51 -> REJECTED；服务只数 51 张参与站运单即停止，
+### reject_reason 含“超额早退…下界为 51…超过本单上限 50”，旧库不被本服务改动。
+POST {{host}}/api/swap-orders
+Content-Type: application/json
+
+{
+  "order_no": "SO-DEMO-FAST-EARLY",
+  "target_codes": {"A001": "B002", "B002": "A001"},
+  "rewrite_cap": 50
+}
+
+### 12. 【快速额度·刚好够用】先重置，再给 D004 站补 6 张（D=7、C=2）：
+###   POST {{host}}/api/admin/reseed
+###   （补录 SQL 同上，station_id=4、station_code='D004'、n=6、前缀 WB-FAST-EDGE-D）
+### C<->D 准确总笔数 = 2*min(2,7)+max(2,7) = 11。cap=10 差一笔 -> REJECTED（下界 11）：
+POST {{host}}/api/swap-orders
+Content-Type: application/json
+
+{
+  "order_no": "SO-DEMO-EDGE-NO",
+  "target_codes": {"C003": "D004", "D004": "C003"},
+  "rewrite_cap": 10
+}
+
+### cap=11 与准确票数相等 -> 201 COMPLETED，planned_total=actual_rewrites=11，
+### 响应格式与普通单完全一致（plan 三步：C 借码 2、D 搬站 7、C 还码 2）：
+POST {{host}}/api/swap-orders
+Content-Type: application/json
+
+{
+  "order_no": "SO-DEMO-EDGE-OK",
+  "target_codes": {"C003": "D004", "D004": "C003"},
+  "rewrite_cap": 11
+}
+
+### 13. 【一张单含多组互不相交的两站对调】(A<->B)+(C<->D)，
+### 快路径只数这 4 个参与站：总笔数 10+4=14，共 6 步、复用同一空闲码 F000。
+### （建议先 POST /api/admin/reseed 回到种子数据）
+POST {{host}}/api/swap-orders
+Content-Type: application/json
+
+{
+  "order_no": "SO-DEMO-MULTI-PAIR",
+  "target_codes": {
+    "A001": "B002", "B002": "A001",
+    "C003": "D004", "D004": "C003"
+  },
+  "rewrite_cap": 50
+}
+
+### 14. 查看快速演示脚本的完整断言式流程（本地或 MODE=docker）：
+###   demo/fast_quota_demo.sh
+###   MODE=docker demo/fast_quota_demo.sh

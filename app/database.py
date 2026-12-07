@@ -37,6 +37,61 @@ CREATE TABLE IF NOT EXISTS free_code_state (
     id        INTEGER PRIMARY KEY CHECK (id = 1),
     free_code TEXT
 );
+
+-- 旧库变更版本号：由下面的触发器在 stations/waybills/free_code_state
+-- 发生任何 INSERT/UPDATE/DELETE（包括本服务之外的直接补录）时递增。
+-- 接单流程据此做“计数快照之后、登记之前旧库是否又有提交”的廉价复核。
+CREATE TABLE IF NOT EXISTS legacy_meta (
+    id       INTEGER PRIMARY KEY CHECK (id = 1),
+    revision INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO legacy_meta(id, revision) VALUES (1, 0);
+
+CREATE TRIGGER IF NOT EXISTS trg_legacy_meta_waybills_ins
+AFTER INSERT ON waybills
+BEGIN
+    UPDATE legacy_meta SET revision = revision + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_legacy_meta_waybills_upd
+AFTER UPDATE ON waybills
+BEGIN
+    UPDATE legacy_meta SET revision = revision + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_legacy_meta_waybills_del
+AFTER DELETE ON waybills
+BEGIN
+    UPDATE legacy_meta SET revision = revision + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_legacy_meta_stations_ins
+AFTER INSERT ON stations
+BEGIN
+    UPDATE legacy_meta SET revision = revision + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_legacy_meta_stations_upd
+AFTER UPDATE ON stations
+BEGIN
+    UPDATE legacy_meta SET revision = revision + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_legacy_meta_stations_del
+AFTER DELETE ON stations
+BEGIN
+    UPDATE legacy_meta SET revision = revision + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_legacy_meta_free_ins
+AFTER INSERT ON free_code_state
+BEGIN
+    UPDATE legacy_meta SET revision = revision + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_legacy_meta_free_upd
+AFTER UPDATE ON free_code_state
+BEGIN
+    UPDATE legacy_meta SET revision = revision + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_legacy_meta_free_del
+AFTER DELETE ON free_code_state
+BEGIN
+    UPDATE legacy_meta SET revision = revision + 1 WHERE id = 1;
+END;
 """
 
 # 演示种子数据：A/B/C/D 四个站 + 一个空闲码 F0

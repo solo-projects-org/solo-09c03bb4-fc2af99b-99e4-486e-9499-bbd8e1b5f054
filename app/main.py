@@ -46,6 +46,8 @@ def submit_order(payload: SwapOrderIn) -> dict:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except service.LegacyDiverged as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except service.LegacyBusyRetry as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except service.SimulatedCrash as exc:  # pragma: no cover - raise 模式下由测试覆盖
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

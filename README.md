@@ -18,6 +18,17 @@
 6. **中断续做**：每步“旧库事务提交后、进度落账前”崩溃也不会乱——重启后
    按单号把旧库实际站码/空闲码与方案的各前缀逐一比对，认出已生效的步数，
    从下一步继续，返回**实际累计改写笔数**（崩溃那步的笔数按旧库实况补记，不重不漏）。
+7. **额度快检与快照复核（本次优化）**：一张单可含几组互不相交的两站对调
+   （`{A:B,B:A,C:D,D:C}`）。快路径**只数参与站的运单**（`station_id IN (...)`
+   走 `idx_waybills_station_id`），并流式逐张计数；每数一张就更新“所有借码站
+   组合的最优总笔数下界” `Σ(cx+cy+min(cx,cy))` 的部分计数版本，一旦下界超过
+   上限立即停止数票，退回原因给出**已证实的下界**与实际数过的票数。额度够用时
+   用同一份快照的准确票数走原规划器排单，响应格式不变。计数与排单在同一个
+   SQLite 只读快照事务内；旧库新增 `legacy_meta.revision`（触发器维护，任何
+   站/运单/空闲码写入都递增，含服务外直接补录）。登记 `RUNNING` 单前再以
+   `BEGIN IMMEDIATE` 复核版本指纹：快照后旧库若有提交，就用新快照重判（最多 3 轮）；
+   持续竞争则返回 409 提示重试，且**不登记任何单据、不留执行中的单**。
+   非纯两站对调（3 站循环、单向映射等）自动回退原全仓计数 + 通用规划路径。
 
 ### 搬运算法（循环分解）
 
@@ -36,21 +47,27 @@ s1 → F（借码），sk → s1，s{k-1} → sk，…，s2 → s3，F → s2（
 ```
 app/
   config.py     环境变量配置（库路径、故障注入开关）
-  database.py   两个 SQLite 库的 schema、连接、演示种子数据、重置
-  planner.py    置换校验、循环分解、搬运步骤生成、额度测算
-  service.py    接单、单步事务提交、旧库对账、续做、并发互斥
+  database.py   两个 SQLite 库的 schema、连接、演示种子数据、重置；
+                旧库 legacy_meta 版本表 + 变更触发器
+  planner.py    置换校验、循环分解、搬运步骤生成、额度测算（通用路径）
+  quota.py      两站对调快路径：形状识别、参与站流式计数、超额早退、
+                已证实下界、快照版本指纹与登记前复核
+  service.py    接单（快照评估/重判循环/登记）、单步事务提交、
+                旧库对账、续做、并发互斥
   schemas.py    Pydantic 模型
   main.py       FastAPI 路由
-tests/          12 个 pytest 场景用例
+tests/          21 个 pytest 场景用例（12 个原场景 + 9 个快额度专项）
 demo/
-  requests.http 可直接发的 API 请求集合
-  demo.sh       端到端演示（含真实进程退出 + 重启续做）
+  requests.http        可直接发的 API 请求集合（含早退/边界/多组对调）
+  demo.sh              端到端演示（含真实进程退出 + 重启续做）
+  fast_quota_demo.sh   快额度演示：超额早退（下界 51）与 cap=11 边界刚好够用
 Dockerfile, docker-compose.yml, requirements.txt
 ```
 
 ### 数据布局
 
-- 旧库 `legacy_warehouse.db`：`stations`、`waybills`、`free_code_state`
+- 旧库 `legacy_warehouse.db`：`stations`、`waybills`、`free_code_state`，
+  以及 `legacy_meta(revision)` + 9 个变更触发器（接单前的提交检测）
 - 进度库 `swap_progress.db`：`swap_orders`（单主表，状态机
   `RUNNING/COMPLETED/REJECTED`）、`swap_progress`（已应用步数、每步实际笔数）
 
@@ -81,6 +98,15 @@ python3 -m venv .venv
 demo/demo.sh
 ```
 
+快速额度专项演示（超额早退 + 额度刚好够用，脚本内带断言；
+默认用仓库 `.venv` 起本地服务，`MODE=docker` 则走 Docker Compose
+并在容器内直接补录旧库）：
+
+```bash
+demo/fast_quota_demo.sh
+MODE=docker demo/fast_quota_demo.sh
+```
+
 ## 4. API 一览
 
 | 方法 | 路径 | 说明 |
@@ -105,6 +131,17 @@ curl -X POST http://localhost:8000/api/swap-orders \
 
 响应关键字段：`status`、`plan`（每步 from/to、笔数、借码/搬站/还码类型）、
 `planned_total`（测算总笔数）、`actual_rewrites`（实际累计笔数）。
+超额度早退时响应结构不变，已证实的改写笔数下界与“数了多少张参与站运单”
+写在 `reject_reason` 文案中，例如：
+
+```
+额度检查超额早退：本单含 1 组互不相交的两站对调，仅清点参与站运单 51 张
+即停止数票；……已证实任何借码站组合的总改写笔数下界为 51，
+该下界已超过本单上限 50，整单退回，旧库保持原样
+```
+
+登记前若旧库在快照之后又有提交，服务会自动按新数据重判；连续 3 轮仍竞争时
+返回 `409`，`detail` 提示重试，且进度库中不会出现该单号。
 
 ### 中断续做演示
 
@@ -122,25 +159,63 @@ curl -X POST http://localhost:8000/api/swap-orders/SO-CRASH/resume
 
 ## 5. 实测结果（本仓库环境，2026-12-07）
 
-环境无 Docker 守护进程，容器文件已通过 YAML 解析与构建文件核对，
-实际试跑使用本机 venv（Python 3.11，FastAPI 0.165.2，Pydantic 2.14.4）。
+本沙箱**没有 docker CLI / 守护进程**（`docker info` 不可用、无容器运行时），
+因此 Docker Compose 未能在此实际 `up`；`docker-compose.yml` 已通过 YAML 解析，
+Dockerfile 构建上下文会原样拷贝 `app/`（含新增 `quota.py`），数据卷仍为
+`swap-data:/data` 未改。所有功能实测使用本机 venv（Python 3.11.2，
+FastAPI 0.165.2，Pydantic 2.14.4，pytest 9.2.0），并以真实 uvicorn 进程跑了演示脚本。
 
-- **单元/场景测试**：`pytest -q` → **12 passed**，覆盖
-  两站互换全流程、超额度退回且旧库不变、第一步后崩溃→重启续做、
-  续做幂等、活跃单互斥（含并发双提交 201/409）、3 站循环选最小枢轴、
-  双不相交循环共用空闲码、无空闲码退回、非法映射退回、未知单号 404、重号 409。
-- **真实进程中断演练**（`demo/demo.sh`，`os._exit` 真退出后重启）：
-  - 崩溃后旧库：A 站已挂 `F000`、其 3 张运单同步为 `F000`、空闲码位为空；
-    进度库仍为 0 步、单据 `RUNNING`。
-  - 重启后 `resume`：服务对账识别第 1 步已生效，补记 3 笔后从第 2 步续做，
-    最终 `COMPLETED`，`resumed=true`，实际累计 **10 笔**，空闲码原样归还，
-    全部运单 `station_id` 归属不变、`station_code` 与所属站一致。
-- **额度退回**：上限 9 < 测算 10，返回 `REJECTED` 并附原因，旧库快照前后完全一致。
-- **3 站循环** A→B→C→A：最小站 C（2 单）做枢轴，4 步共 **11 笔**（2×2+3+4）。
-- 服务日志无 error/traceback；OpenAPI schema 正常生成（7 个路径）。
+- **测试**：`pytest -q` → **21 passed**（原 12 个场景全部保持通过，
+  新增 `tests/test_fast_quota.py` 9 个用例 + `tests/conftest.py` 共享夹具）。
+  新增覆盖：形状识别（合法多组对调 / 3 循环 / 单向 / 自环 / 不闭合）、
+  快路径与通用回退的分派、`cap==准确值` 接受且 `planned_total` 准确、
+  `cap==准确值-1` 退回且原因含已证实下界、500 张补录下数 51 张即早退
+  （下界 51 是真实最优 511 的保守下界）、**计数事务期间另一连接直接补录
+  不被快照读到**、**登记前补录触发第二轮重判并按新票数执行（A=8/B=4 → 16 笔）**、
+  **每轮复核都有新提交时 409 且进度库无该单/无 RUNNING**。
+- **性能对照**（临时库脚本 `/tmp/swap-scratch/bench_quota.py`，可复现思路）：
+  - 192,010 张运单 / 52 个站、本单只涉 A(3)/B(4)：旧实现全仓
+    `GROUP BY station_id` 约 **17 ms**；新快路径（cap=9 早退，数 7 张）
+    约 **0.9 ms**；cap=10 准确排单（数完参与站 7 张）约 **0.9 ms**。
+  - 极端库（A 站补到 200,003 张、全库约 39.2 万票）、cap=100：旧全仓聚合
+    约 **43 ms**；新早退路径约 **1.7 ms**，只扫描 **101** 张参与站运单
+    即给出下界 101 并停止。早退扫描量上界约为 `cap+1`，与全仓运单量无关。
+- **新演示脚本** `demo/fast_quota_demo.sh`（真实 uvicorn，脚本内断言全部通过，
+  退出码 0）：
+  - 补录 2000 张 A 票（A=2003）后 `cap=50`：`SO-FAST-EARLY` 返回
+    `REJECTED`，`reject_reason` 明示“仅清点参与站运单 **51** 张即停止…
+    已证实…下界为 **51**…超过本单上限 50”；随后 `GET /api/legacy` 确认
+    空闲码仍 `F000`、A 站仍 `A001` 且 2003 票，服务未做换码写入。
+  - 重置后给 D 补 6 张（C=2、D=7，准确 11 笔）：`cap=10` 的
+    `SO-FAST-EDGE-NO` 返回 `REJECTED` 且下界 **11**；`cap=11` 的
+    `SO-FAST-EDGE-OK` 返回 `201 COMPLETED`，`planned_total=actual_rewrites=11`，
+    计划为 C 借码 2 → D 搬站 7 → C 还码 2；换后 C=`D004`、D=`C003`、
+    空闲码归还 `F000`，全部运单 `station_code` 与所属站一致。
+- **原端到端演示** `demo/demo.sh` 重跑退出码 0：真实 `os._exit(88)` 崩溃后
+  重启 `resume` 仍 `COMPLETED`、`resumed=true`、实际 **10 笔**；
+  cap=9 的额度退回现在走快路径早退（数 7 张、下界 10）；3 站循环仍 **11 笔 4 步**；
+  并发双提交 `[201, 409]` 等原行为不变。
+- 服务日志无 error/traceback；无新增 API 路径，OpenAPI 仍为 7 个路径，
+  响应模型 `SwapOrderOut` 字段未变（下界信息在 `reject_reason` 文案中）。
 
 ## 6. 设计取舍与待完成项
 
+- **Docker Compose 未在本环境实跑**：沙箱无 docker 二进制/守护进程；
+  已核对 compose 卷与构建文件、YAML 可解析，并用等价的本地 venv + 真实
+  SQLite/uvicorn 完成全部功能与演示验证。在有 Docker 的环境执行
+  `docker compose up --build` 与 `MODE=docker demo/fast_quota_demo.sh`
+  即可复现容器内演示；首次启动新代码会在既有 `swap-data` 卷的旧库上
+  `CREATE TABLE/TRIGGER IF NOT EXISTS` 自动补上 `legacy_meta`。
+- **`legacy_meta` 是对旧库的轻量 schema 扩展**：9 个触发器随任何 DML 维护
+  单调版本号，是“快照后是否有提交”的权威廉价标记；若旧库由外部严格管控
+  schema，需要 DBA 确认，或改用内容指纹/外部版本表（`quota.legacy_state_fingerprint`
+  已集中在一处，替换成本低）。若有人主动 DROP 触发器/版本表或直接替换 DB
+  文件，版本检测会失效，这类人工破坏仍由执行期前置校验与对账（409 人工介入）兜底。
+- **重判窗口覆盖到登记前**：快照评估 → `BEGIN IMMEDIATE` 版本复核 →
+  写进度库登记，期间持旧库写锁，外部提交会被 `busy_timeout` 串行化；
+  登记之后的执行期若再发生服务外补录，`planned_total` 仍是快照测算值，
+  但每步 `actual_rewrites` 按 `UPDATE ... rowcount` 如实累计。若要求执行期
+  也硬性守额度，可在每步前追加票数复核。
 - **单机/单 worker 部署**：互斥锁是进程内锁，水平扩容需换分布式锁或把
   “活跃单”约束下沉为数据库事务（SQLite 写锁串行化可兜底，但多容器访问同一
   文件卷本身不推荐）。
@@ -151,5 +226,7 @@ curl -X POST http://localhost:8000/api/swap-orders/SO-CRASH/resume
 - **退回语义**：所有可预期失败（超额度、非法置换、无空闲码、空变更）都在动旧库
   之前拦截；执行期异常保留 `RUNNING` 现场，走 resume 路径而不是自动回滚，
   避免与“旧库一步一提交”的约束冲突。
-- 待完善：接入结构化日志与请求追踪；`/api/admin/reseed` 增加鉴权/仅非生产可用；
-  若旧库换成其他数据库，需把 `BEGIN IMMEDIATE`、`changes()` 等 SQLite 方言适配掉。
+- 待完善：接入结构化日志与请求追踪（把早退轮数、扫描票数、下界、重判次数
+  写成指标/日志）；`/api/admin/reseed` 增加鉴权/仅非生产可用；
+  若旧库换成其他数据库，需把 `BEGIN IMMEDIATE`、`changes()`、触发器版本号等
+  SQLite 方言适配掉。
